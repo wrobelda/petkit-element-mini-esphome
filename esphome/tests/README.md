@@ -16,6 +16,7 @@ shipping framing and parsing code.
 |---|---|
 | `test_protocol.cpp` | CRC, frame construction and validation, status parsing, and wheel-result parsing |
 | `test_framer.cpp` | Receive assembly, split and consecutive frames, stray headers, invalid lengths, and resynchronization |
+| `test_feed_outcome.cpp` | Stored outcome codes, outcome selection, labels, and serving-count saturation |
 
 The protocol test rejects corrupted and truncated frames and compares generated
 packets with captured status, door, wheel-query, and boot-configuration vectors.

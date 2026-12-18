@@ -27,7 +27,7 @@ ESPHome does not need to drive the motors or read their sensors directly.
 | Controls | Feed now, Open door, Close door, Beep, Refresh status, Restart motor controller |
 | Status | Food detected, Power source, Adapter voltage, Battery voltage |
 | Configuration | Wi-Fi indicator; enable, time, and amount for each schedule |
-| Diagnostics | Dispenser door sensor level, Dispenser wheel sensor level, Adapter ADC, Battery ADC, Manual feed button, Wi-Fi reset button |
+| Diagnostics | Last feed, Schedule 1–4 result, Dispenser door sensor level, Dispenser wheel sensor level, Adapter ADC, Battery ADC, Manual feed button, Wi-Fi reset button |
 
 `Feed now` requests one complete motor-controller wheel cycle. Petkit describes
 this serving as approximately 5 g, but the feeder does not measure food weight.
@@ -108,9 +108,45 @@ from the PCF8563, enabled schedules do not depend on Home Assistant, Wi-Fi, the
 router, or Internet access. Feeding history for events completed while Home
 Assistant is disconnected is not persisted or replayed.
 
+### Feed diagnostics
+
+`Last feed` is a timestamp. It shows the end time of the last feed
+transaction that dispensed at least one serving. Scheduled feeds, `Feed now`, and the
+physical button all update it. A dispensed serving is one whose counted wheel
+motion the ISD91230 motor controller reported complete.
+
+Each `Schedule N result` sensor shows the outcome of the most recent run of
+that slot. Each run of the slot replaces the value. A disabled slot
+does not run, and its result stays the same. The possible values are:
+
+| Value | Meaning |
+|---|---|
+| `Dispensed` | All requested servings completed and the door close was confirmed. |
+| `Dispensed, door close not confirmed` | All servings completed, but the motor controller did not confirm the door close. |
+| `Failed: door open not confirmed` | The motor controller did not confirm the door open. No food was requested. |
+| `Failed: dispenser timed out` | The wheel motion did not complete in time. The amount dispensed is unknown. |
+| `Failed: motor controller reset` | The ESP8266 reset the motor controller during the feed. |
+| `Skipped: feeder busy` | Another feed was active at the scheduled time. |
+| `Skipped: motor controller not ready` | The motor controller startup handshake was not complete. |
+| `Skipped: invalid amount` | The requested serving count was outside the accepted range. |
+| `Feeding` | The feed is in progress. |
+| `Unknown: feeder restarted during feed` | The ESP8266 restarted before the feed finished. |
+| `Failed: nothing dispensed` | The feed ended without a completed serving and without a recorded failure. This indicates a firmware error. |
+| `No result` | The slot did not run since this firmware was installed. |
+
+The firmware stores the last feed time and the slot results in flash. They
+survive a reboot. The component reports each finished transaction through the
+`on_feed_finished` automation trigger, with the variables `outcome` and
+`servings`. The `servings` value stops at 255. A held manual feed can
+dispense more servings than that.
+
+If the motor controller restarts by itself during a feed, the ESP8266 does not
+detect the restart. The feed then ends as `Failed: dispenser timed out`.
+
 Four slots is a configuration choice, not a hardware limit. To add slots,
-extend the schedule entities, the `schedule_last_run` array, and the slot bound
-in `run_scheduled_feed` in [`petkit-feeder.yaml`](petkit-feeder.yaml).
+extend the schedule entities, the `schedule_last_run` and `schedule_result`
+arrays, the result sensors, and the slot bounds in `run_scheduled_feed`,
+`publish_feed_diagnostics`, and `on_feed_finished` in [`petkit-feeder.yaml`](petkit-feeder.yaml).
 
 ## Indicator behavior
 

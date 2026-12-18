@@ -36,6 +36,24 @@ globals:
     type: std::array<uint32_t, 4>
     restore_value: true
     initial_value: '{0, 0, 0, 0}'
+  # Result of the last run of each schedule slot, as a petkit_feeder
+  # FeedOutcome code. Persisted so the diagnostics survive a reboot.
+  - id: schedule_result
+    type: std::array<uint8_t, 4>
+    restore_value: true
+    initial_value: '{0, 0, 0, 0}'
+  # Slot whose feed transaction is active, or -1 for a feed from another
+  # source. Only one transaction can be active at a time.
+  - id: active_schedule_slot
+    type: int8_t
+    restore_value: false
+    initial_value: '-1'
+  # UTC Unix time of the last transaction that dispensed at least one serving,
+  # or 0 when unknown.
+  - id: last_feed_timestamp
+    type: uint32_t
+    restore_value: true
+    initial_value: '0'
 
 esphome:
   name: ${name}
@@ -61,6 +79,14 @@ esphome:
             }
     - priority: -100
       then:
+        # A slot still marked as feeding was interrupted by an ESP8266
+        # restart; its result is unknown.
+        - lambda: |-
+            for (auto &result : id(schedule_result)) {
+              if (result == petkit_feeder::FEED_OUTCOME_IN_PROGRESS)
+                result = petkit_feeder::FEED_OUTCOME_UNKNOWN_RESTARTED;
+            }
+        - script.execute: publish_feed_diagnostics
         # The M0 setup starts with the normal connecting indication. Honor a
         # restored user preference once all components have initialized.
         - delay: 1s
@@ -253,8 +279,13 @@ script:
     then:
       - lambda: |-
           auto now = id(hardware_time).now();
-          if (!now.is_valid() || slot < 0 || slot >= 4 || servings < 1)
+          if (!now.is_valid() || slot < 0 || slot >= 4)
             return;
+          if (servings < 1) {
+            id(schedule_result)[slot] = petkit_feeder::FEED_OUTCOME_SKIPPED_INVALID_AMOUNT;
+            ESP_LOGW("schedule", "Schedule %d: %d serving(s) is not a valid amount", slot + 1, servings);
+            return;
+          }
           const uint32_t date = now.year * 10000U + now.month * 100U + now.day_of_month;
           if (id(schedule_last_run)[slot] == date) {
             ESP_LOGW("schedule", "Schedule %d already ran on %04u-%02u-%02u", slot + 1,
@@ -265,7 +296,27 @@ script:
           // feeder is busy, the schedule is skipped instead of running late.
           id(schedule_last_run)[slot] = date;
           ESP_LOGI("schedule", "Running schedule %d: %d serving(s)", slot + 1, servings);
-          id(feeder).feed(static_cast<uint8_t>(servings));
+          const auto outcome = id(feeder).feed(static_cast<uint8_t>(servings));
+          id(schedule_result)[slot] = outcome;
+          if (outcome == petkit_feeder::FEED_OUTCOME_IN_PROGRESS)
+            id(active_schedule_slot) = slot;
+          else
+            ESP_LOGW("schedule", "Schedule %d: %s", slot + 1,
+                     petkit_feeder::feed_outcome_to_string(outcome));
+      - script.execute: publish_feed_diagnostics
+
+  - id: publish_feed_diagnostics
+    then:
+      - lambda: |-
+          const std::array<text_sensor::TextSensor *, 4> results = {
+              id(schedule_1_result), id(schedule_2_result),
+              id(schedule_3_result), id(schedule_4_result)};
+          for (size_t i = 0; i < results.size(); i++)
+            results[i]->publish_state(
+                petkit_feeder::feed_outcome_to_string(id(schedule_result)[i]));
+          if (id(last_feed_timestamp) != 0)
+            id(last_feed)->publish_state(
+                ESPTime::from_epoch_utc(id(last_feed_timestamp)).strftime("%Y-%m-%dT%H:%M:%SZ"));
 
 # --- UART to the ISD91230 motor/sensor co-processor ---
 uart:
@@ -304,6 +355,65 @@ petkit_feeder:
     name: "Battery ADC"
   power_source:
     name: "Power source"
+  # Every feed source reports here: schedules, Feed now, and the button.
+  on_feed_finished:
+    - lambda: |-
+        if (servings > 0) {
+          auto now = id(hardware_time).now();
+          if (now.is_valid())
+            id(last_feed_timestamp) = now.timestamp;
+          else
+            ESP_LOGW("feed", "Clock not set; last feed time not updated");
+        }
+        const int slot = id(active_schedule_slot);
+        if (slot >= 0 && slot < 4) {
+          id(schedule_result)[slot] = outcome;
+          id(active_schedule_slot) = -1;
+          ESP_LOGI("schedule", "Schedule %d: %s", slot + 1,
+                   petkit_feeder::feed_outcome_to_string(outcome));
+        }
+    - script.execute: publish_feed_diagnostics
+
+# --- Feed diagnostics ---
+# "Last feed" is the end of the last transaction that dispensed at least one
+# serving, from any source. Each schedule result shows the outcome of that
+# slot's most recent run; it keeps its value until the slot runs again.
+text_sensor:
+  - platform: template
+    id: last_feed
+    name: "Last feed"
+    icon: "mdi:bowl-mix"
+    device_class: timestamp
+    entity_category: diagnostic
+    update_interval: never
+
+  - platform: template
+    id: schedule_1_result
+    name: "Schedule 1 result"
+    icon: "mdi:clipboard-check-outline"
+    entity_category: diagnostic
+    update_interval: never
+
+  - platform: template
+    id: schedule_2_result
+    name: "Schedule 2 result"
+    icon: "mdi:clipboard-check-outline"
+    entity_category: diagnostic
+    update_interval: never
+
+  - platform: template
+    id: schedule_3_result
+    name: "Schedule 3 result"
+    icon: "mdi:clipboard-check-outline"
+    entity_category: diagnostic
+    update_interval: never
+
+  - platform: template
+    id: schedule_4_result
+    name: "Schedule 4 result"
+    icon: "mdi:clipboard-check-outline"
+    entity_category: diagnostic
+    update_interval: never
 
 # --- Physical buttons on the feeder ---
 binary_sensor:

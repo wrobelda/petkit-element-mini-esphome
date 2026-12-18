@@ -18,12 +18,14 @@
 // below are taken from the captured stock traffic where available, and flagged
 // as needing hardware validation where they are not.
 
+#include "esphome/core/automation.h"
 #include "esphome/core/component.h"
 #include "esphome/core/hal.h"
 #include "esphome/components/uart/uart.h"
 #include "esphome/components/sensor/sensor.h"
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #include "esphome/components/text_sensor/text_sensor.h"
+#include "petkit_feed_outcome.h"
 #include "petkit_protocol.h"
 #include "petkit_framer.h"
 
@@ -81,8 +83,9 @@ class PetkitFeeder : public PollingComponent, public uart::UARTDevice {
 
   // Run a normal stock feed transaction. One serving selects one counted M0 wheel
   // cycle and is approximately 5 g, with the usual variation from kibble size,
-  // density, and hopper level.
-  void feed(uint8_t servings);
+  // density, and hopper level. Returns FEED_OUTCOME_IN_PROGRESS when the
+  // transaction starts, or the reason it was skipped.
+  FeedOutcome feed(uint8_t servings);
   // Physical-button mode: keep the outlet open and dispense one serving at a
   // time while the button remains held. Releasing the button prevents another
   // serving from starting; an in-progress serving completes before the outlet
@@ -99,6 +102,13 @@ class PetkitFeeder : public PollingComponent, public uart::UARTDevice {
   // Pulse the ISD91230 reset line to recover a wedged M0.
   void reset_mcu();
 
+  // Called once when a started feed transaction ends, including manual feeds.
+  // The arguments are the FeedOutcome and the number of servings whose motion
+  // the M0 reported complete, saturated at MAX_REPORTED_SERVINGS.
+  void add_on_feed_finished_callback(std::function<void(uint8_t, uint8_t)> &&callback) {
+    this->feed_finished_callback_.add(std::move(callback));
+  }
+
  protected:
   // Build and transmit a frame; returns the sequence number used.
   uint8_t send_packet_(uint8_t type, const uint8_t *payload, uint8_t payload_len);
@@ -109,7 +119,7 @@ class PetkitFeeder : public PollingComponent, public uart::UARTDevice {
   void service_feed_(uint32_t now);
   void start_counted_motion_();
   void start_closing_(uint32_t now);
-  void finish_feed_();
+  void finish_feed_(bool close_confirmed);
   GPIOPin *reset_pin_{nullptr};
   bool send_init_{true};
 
@@ -149,6 +159,11 @@ class PetkitFeeder : public PollingComponent, public uart::UARTDevice {
   };
   FeedState feed_state_{FEED_IDLE};
   uint8_t feed_servings_{1};
+  // Servings whose counted motion completed in the active transaction.
+  uint8_t feed_completed_servings_{0};
+  // First failure seen in the active transaction, or FEED_OUTCOME_NONE.
+  FeedOutcome feed_failure_{FEED_OUTCOME_NONE};
+  CallbackManager<void(uint8_t, uint8_t)> feed_finished_callback_;
   bool manual_feed_{false};
   bool manual_button_held_{false};
   uint8_t feed_door_seq_{0};
@@ -158,6 +173,14 @@ class PetkitFeeder : public PollingComponent, public uart::UARTDevice {
   uint32_t feed_next_action_ms_{0};
   uint32_t feed_deadline_ms_{0};
   uint8_t seq_{0};
+};
+
+class FeedFinishedTrigger : public Trigger<uint8_t, uint8_t> {
+ public:
+  explicit FeedFinishedTrigger(PetkitFeeder *parent) {
+    parent->add_on_feed_finished_callback(
+        [this](uint8_t outcome, uint8_t servings) { this->trigger(outcome, servings); });
+  }
 };
 
 }  // namespace petkit_feeder
