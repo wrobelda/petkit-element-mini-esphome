@@ -1,9 +1,10 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
-from esphome import pins
+from esphome import automation, pins
 from esphome.components import binary_sensor, sensor, text_sensor, uart
 from esphome.const import (
     CONF_ID,
+    CONF_TRIGGER_ID,
     DEVICE_CLASS_VOLTAGE,
     ENTITY_CATEGORY_DIAGNOSTIC,
     STATE_CLASS_MEASUREMENT,
@@ -19,8 +20,12 @@ petkit_feeder_ns = cg.esphome_ns.namespace("petkit_feeder")
 PetkitFeeder = petkit_feeder_ns.class_(
     "PetkitFeeder", cg.PollingComponent, uart.UARTDevice
 )
+FeedFinishedTrigger = petkit_feeder_ns.class_(
+    "FeedFinishedTrigger", automation.Trigger.template(cg.uint8, cg.uint8)
+)
 
 CONF_RESET_PIN = "reset_pin"
+CONF_ON_FEED_FINISHED = "on_feed_finished"
 CONF_SEND_INIT_SEQUENCE = "send_init_sequence"
 CONF_DISPENSER_DOOR_FEEDBACK = "dispenser_door_feedback"
 CONF_FOOD_DETECTED = "food_detected"
@@ -65,6 +70,11 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_POWER_SOURCE): text_sensor.text_sensor_schema(
                 icon="mdi:power-plug-battery",
                 entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            ),
+            # Runs once per started feed transaction with `outcome` (a
+            # FeedOutcome code) and `servings` (completed servings).
+            cv.Optional(CONF_ON_FEED_FINISHED): automation.validate_automation(
+                {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(FeedFinishedTrigger)}
             ),
         }
     )
@@ -111,4 +121,9 @@ async def to_code(config):
             var.set_power_source(
                 await text_sensor.new_text_sensor(config[CONF_POWER_SOURCE])
             )
+        )
+    for conf in config.get(CONF_ON_FEED_FINISHED, []):
+        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
+        await automation.build_automation(
+            trigger, [(cg.uint8, "outcome"), (cg.uint8, "servings")], conf
         )

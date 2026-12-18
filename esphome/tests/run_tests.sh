@@ -13,6 +13,11 @@ c++ -std=c++17 -Wall -Wextra -I../components/petkit_feeder test_framer.cpp -o /t
 /tmp/petkit_test_framer
 
 echo
+echo "== C++ feed outcome unit test =="
+c++ -std=c++17 -Wall -Wextra -I../components/petkit_feeder test_feed_outcome.cpp -o /tmp/petkit_test_feed_outcome
+/tmp/petkit_test_feed_outcome
+
+echo
 echo "== Capture regression test =="
 python3 test_captures.py
 

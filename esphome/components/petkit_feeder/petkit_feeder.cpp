@@ -180,6 +180,7 @@ void PetkitFeeder::handle_frame_(const uint8_t *frame, uint8_t len) {
 
       if (this->feed_state_ == FEED_DISPENSING && seq == this->feed_motion_seq_ && result.complete) {
         ESP_LOGI(TAG, "Feed motion complete: %u serving(s)", this->feed_servings_);
+        this->feed_completed_servings_ = add_servings(this->feed_completed_servings_, this->feed_servings_);
         if (this->manual_feed_ && this->manual_button_held_) {
           // A type-0x0C completion marks the boundary between the discrete
           // servings during a held manual feed. Stock waits 10 FreeRTOS ticks
@@ -203,7 +204,7 @@ void PetkitFeeder::handle_frame_(const uint8_t *frame, uint8_t len) {
     case PKT_DOOR_CLOSED:
       ESP_LOGI(TAG, "Door close complete (seq=%u)", seq);
       if (this->feed_state_ == FEED_WAIT_CLOSE && seq == this->feed_door_seq_)
-        this->finish_feed_();
+        this->finish_feed_(true);
       break;
     default:
       ESP_LOGV(TAG, "RX type=0x%02X seq=%u len=%u", type, seq, len);
@@ -224,28 +225,31 @@ void PetkitFeeder::get_status() { this->send_packet_(PKT_GET_STATUS, nullptr, 0)
 static const uint8_t WHEEL_QUERY[4] = {0x00, 0x02, 0x01, 0x50};
 static const uint32_t DOOR_TIMEOUT_MS = 4000;
 
-void PetkitFeeder::feed(uint8_t servings) {
+FeedOutcome PetkitFeeder::feed(uint8_t servings) {
   if (!this->ready_()) {
     ESP_LOGW(TAG, "Feed ignored: still initializing");
-    return;
+    return FEED_OUTCOME_SKIPPED_NOT_READY;
   }
   if (this->feed_state_ != FEED_IDLE) {
     ESP_LOGW(TAG, "Feed ignored: another feed is active");
-    return;
+    return FEED_OUTCOME_SKIPPED_BUSY;
   }
   if (!protocol::serving_count_is_valid(servings)) {
     ESP_LOGW(TAG, "Feed ignored: serving count %u is outside 1..%u", servings,
              protocol::MAX_SERVINGS);
-    return;
+    return FEED_OUTCOME_SKIPPED_INVALID_AMOUNT;
   }
   this->manual_feed_ = false;
   this->manual_button_held_ = false;
   this->feed_servings_ = servings;
+  this->feed_completed_servings_ = 0;
+  this->feed_failure_ = FEED_OUTCOME_NONE;
   const uint8_t door_param = 0x1E;
   this->feed_door_seq_ = this->send_packet_(PKT_OPEN_DOOR, &door_param, 1);
   this->feed_state_ = FEED_WAIT_OPEN;
   this->feed_deadline_ms_ = millis() + DOOR_TIMEOUT_MS;
   ESP_LOGI(TAG, "Feed started: %u serving(s)", servings);
+  return FEED_OUTCOME_IN_PROGRESS;
 }
 
 void PetkitFeeder::manual_feed_start() {
@@ -268,6 +272,8 @@ void PetkitFeeder::manual_feed_start() {
   this->manual_feed_ = true;
   this->manual_button_held_ = true;
   this->feed_servings_ = 1;
+  this->feed_completed_servings_ = 0;
+  this->feed_failure_ = FEED_OUTCOME_NONE;
   const uint8_t door_param = 0x1E;
   this->feed_door_seq_ = this->send_packet_(PKT_OPEN_DOOR, &door_param, 1);
   this->feed_state_ = FEED_WAIT_OPEN;
@@ -306,13 +312,25 @@ void PetkitFeeder::start_closing_(uint32_t now) {
   this->feed_deadline_ms_ = now + DOOR_TIMEOUT_MS;
 }
 
-void PetkitFeeder::finish_feed_() {
+void PetkitFeeder::finish_feed_(bool close_confirmed) {
+  const FeedOutcome outcome =
+      decide_feed_outcome(this->feed_failure_, this->feed_completed_servings_, close_confirmed);
+  if (outcome == FEED_OUTCOME_NOTHING_DISPENSED)
+    ESP_LOGE(TAG, "Feed transaction ended without a completed serving or a recorded failure");
+  const uint8_t servings = this->feed_completed_servings_;
+
+  // Return to idle before running callbacks, so an automation can start the
+  // next feed from its own actions.
   this->feed_state_ = FEED_IDLE;
   this->manual_feed_ = false;
   this->manual_button_held_ = false;
   this->feed_query_pending_ = false;
   this->feed_deadline_ms_ = 0;
-  ESP_LOGI(TAG, "Feed transaction finished");
+  this->feed_completed_servings_ = 0;
+  this->feed_failure_ = FEED_OUTCOME_NONE;
+  ESP_LOGI(TAG, "Feed transaction finished: %s, %u serving(s) dispensed", feed_outcome_to_string(outcome),
+           servings);
+  this->feed_finished_callback_.call(outcome, servings);
 }
 
 void PetkitFeeder::service_feed_(uint32_t now) {
@@ -324,15 +342,19 @@ void PetkitFeeder::service_feed_(uint32_t now) {
       static_cast<int32_t>(now - this->feed_deadline_ms_) >= 0) {
     if (this->feed_state_ == FEED_WAIT_CLOSE) {
       ESP_LOGW(TAG, "Door-close completion timed out");
-      this->finish_feed_();
+      this->finish_feed_(false);
     } else if (this->feed_state_ == FEED_DISPENSING && this->reset_pin_ != nullptr) {
       // A zero-count command is not a stop: the M0 decrements it and can wrap
       // to 255. Reset is therefore the only verified way to stop timed-out
       // motion before asking the freshly initialized M0 to close the door.
       ESP_LOGE(TAG, "Feed motion timed out; resetting motor controller");
+      this->feed_failure_ = FEED_OUTCOME_MOTION_TIMEOUT;
       this->reset_mcu();
     } else {
       ESP_LOGW(TAG, "Feed stage timed out; closing door");
+      if (this->feed_failure_ == FEED_OUTCOME_NONE)
+        this->feed_failure_ = this->feed_state_ == FEED_WAIT_OPEN ? FEED_OUTCOME_DOOR_OPEN_TIMEOUT
+                                                                   : FEED_OUTCOME_MOTION_TIMEOUT;
       this->start_closing_(now);
     }
     return;
@@ -409,9 +431,6 @@ void PetkitFeeder::reset_mcu() {
   this->reset_pin_->digital_write(true);
   delay(20);
   this->reset_pin_->digital_write(false);
-  // Drop any active motion state so nothing resumes across an M0 reset.
-  if (this->feed_state_ != FEED_IDLE)
-    this->finish_feed_();
   this->assembler_.reset();
   // Restart the handshake cleanly, clearing any pending ack-wait state.
   this->init_step_ = this->send_init_ ? 0 : INIT_SEQ_COUNT;
@@ -419,6 +438,13 @@ void PetkitFeeder::reset_mcu() {
   this->init_deadline_ = 0;
   this->init_next_ms_ = millis() + 500;
   this->close_on_ready_ = true;
+  // Drop any active motion state so nothing resumes across an M0 reset. This
+  // runs last, so a feed-finished automation sees the restarted handshake.
+  if (this->feed_state_ != FEED_IDLE) {
+    if (this->feed_failure_ == FEED_OUTCOME_NONE)
+      this->feed_failure_ = FEED_OUTCOME_MCU_RESET;
+    this->finish_feed_(false);
+  }
 }
 
 void PetkitFeeder::dump_config() {

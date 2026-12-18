@@ -271,11 +271,12 @@ Expected cloud traffic topology from firmware strings:
 
 ## Deliverable & tests
 - `esphome/components/petkit_feeder/` — `petkit_protocol.h` (pure framing/CRC),
-  `petkit_framer.h` (pure RX assembler), both shared by
-  firmware and tests; `petkit_feeder.{h,cpp}` (bus master); `__init__.py`.
+  `petkit_framer.h` (pure RX assembler), `petkit_feed_outcome.h` (pure feed
+  outcome codes and selection), all shared by firmware and tests; `petkit_feeder.{h,cpp}` (bus master); `__init__.py`.
 - `esphome/petkit-feeder.yaml`, `esphome/README.md`.
 - `esphome/tests/` (`./run_tests.sh`): `test_protocol.cpp` (native C++ on the
-  shipping code, vectors = captured frames), `test_captures.py` (capture
+  shipping code, vectors = captured frames), `test_feed_outcome.cpp`
+  (outcome codes and serving-count saturation), `test_captures.py` (capture
   regression), `verify_firmware.py` (dual-chip instruction-level proof).
 - Verified: `esphome config` passes and the ESP8266 build fits the 2 MiB module;
   keep current resource measurements in `esphome/README.md` rather than
